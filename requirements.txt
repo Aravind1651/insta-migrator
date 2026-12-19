@@ -1,0 +1,11 @@
+﻿instagrapi>=3.2
+Pillow
+python-dotenv
+flask
+gunicorn
+# moviepy 2 dependencies (moviepy itself is installed with --no-deps, see render.yaml):
+decorator
+imageio
+imageio-ffmpeg
+numpy
+proglog

@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: insta-migrator
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && pip install --no-deps "moviepy==2.2.1"
+    # One worker so every request sees the same in-memory job and Instagram login.
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 0 --bind 0.0.0.0:$PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.0"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: APP_PASSWORD
+        sync: false
+      - key: IG_USERNAME
+        sync: false
+      - key: IG_PASSWORD
+        sync: false
+      - key: IG_SESSION
+        sync: false

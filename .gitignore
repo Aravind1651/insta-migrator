@@ -1,0 +1,9 @@
+# secrets - never commit
+.env
+session.json
+IG_SESSION.txt
+
+.venv/
+__pycache__/
+downloads/
+posted.json
