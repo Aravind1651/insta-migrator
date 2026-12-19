@@ -117,6 +117,40 @@ def reset_client() -> None:
 
 # ---------- the actual work ----------
 
+def make_thumbnail(cl: Client, info, video: Path, folder: Path, log=print) -> Path | None:
+    """Cover image for the upload, so instagrapi doesn't need MoviePy.
+
+    1. The original reel's cover from Instagram (keeps the same cover).
+    2. Otherwise a frame grabbed from the video with the bundled ffmpeg.
+    3. Otherwise None, and instagrapi tries to make one itself.
+    """
+    if info.thumbnail_url:
+        try:
+            path = Path(cl.photo_download_by_url(str(info.thumbnail_url), filename="cover", folder=folder))
+            if path.exists() and path.stat().st_size > 0:
+                log("Using the original reel's cover image.")
+                return path
+        except Exception as e:
+            log(f"Couldn't download the original cover ({type(e).__name__}); grabbing a frame instead.")
+
+    try:
+        import subprocess
+        import imageio_ffmpeg
+
+        out = folder / "cover_frame.jpg"
+        subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", "0.5", "-i", str(video),
+             "-frames:v", "1", "-q:v", "2", str(out)],
+            check=True, timeout=60,
+        )
+        if out.exists() and out.stat().st_size > 0:
+            log("Using a frame from the video as the cover.")
+            return out
+    except Exception as e:
+        log(f"Couldn't grab a frame ({type(e).__name__}).")
+    return None
+
+
 def migrate(url: str, log=print, code_handler=console_code_handler) -> str:
     """Download one reel and post it. Nothing is kept afterwards. Returns the new reel's URL."""
     url = url.strip()
@@ -143,8 +177,10 @@ def migrate(url: str, log=print, code_handler=console_code_handler) -> str:
             log(f"Waiting {wait:.0f}s before uploading...")
             time.sleep(wait)  # don't upload the instant we downloaded
 
+            thumb = make_thumbnail(cl, info, video, Path(tmp), log)
+
             log("Uploading to your new account (this can take a minute)...")
-            media = cl.clip_upload(video, caption)
+            media = cl.clip_upload(video, caption, thumbnail=thumb)
     except LoginRequired:
         reset_client()  # force a re-login next time
         raise MigrateError("Instagram logged us out. Try again (it will log in afresh).")
