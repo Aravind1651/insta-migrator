@@ -7,6 +7,7 @@ Login comes from environment variables (or a local .env file):
 
 Command line:
     python migrate.py <reel-link>
+    python migrate.py --download=<reel-link>   just save the video (+ caption) to ./downloads
     python migrate.py --export-session    write the saved login as one line for IG_SESSION
 """
 
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from instagrapi import Client
-from instagrapi.exceptions import LoginRequired, TwoFactorRequired
+from instagrapi.exceptions import ClientNeedsUpgradeError, LoginRequired, TwoFactorRequired
 
 BASE = Path(__file__).resolve().parent
 SESSION_FILE = BASE / "session.json"  # used only when running on your own PC
@@ -30,6 +31,7 @@ load_dotenv(BASE / ".env")
 USERNAME = os.getenv("IG_USERNAME", "")
 PASSWORD = os.getenv("IG_PASSWORD", "")
 SESSION_ENV = os.getenv("IG_SESSION", "").strip()
+SESSIONID = os.getenv("IG_SESSIONID", "").strip()  # 'sessionid' cookie from a browser login
 
 
 class MigrateError(Exception):
@@ -54,6 +56,25 @@ def _login(cl: Client, code_handler) -> None:
         if not code:
             raise MigrateError("Login cancelled: no two-factor code entered.")
         cl.login(USERNAME, PASSWORD, verification_code=code)
+
+
+def _fresh_login(cl: Client, code_handler, log) -> None:
+    """Log in with the browser sessionid if given, else with the password."""
+    if SESSIONID:
+        log("Logging in with the browser sessionid...")
+        try:
+            cl.login_by_sessionid(SESSIONID)
+            return
+        except Exception as e:
+            raise MigrateError(f"The IG_SESSIONID didn't work ({type(e).__name__}). "
+                               "Copy a fresh sessionid from your browser.")
+    try:
+        _login(cl, code_handler)
+    except ClientNeedsUpgradeError:
+        raise MigrateError(
+            "Instagram rejected the password login (\"app out of date\"). "
+            "Log in to the account at instagram.com in a browser, copy the 'sessionid' cookie, "
+            "and set it as IG_SESSIONID.")
 
 
 def _load_saved_settings() -> dict | None:
@@ -81,8 +102,8 @@ def get_client(log=print, code_handler=console_code_handler) -> Client:
         if _client is not None:
             return _client
 
-        if not USERNAME or not PASSWORD:
-            raise MigrateError("IG_USERNAME and IG_PASSWORD are not set.")
+        if not SESSIONID and not SESSION_ENV and (not USERNAME or not PASSWORD):
+            raise MigrateError("Set IG_SESSIONID, or IG_USERNAME and IG_PASSWORD.")
 
         cl = Client()
         cl.delay_range = [2, 5]  # human-like pause between API calls
@@ -92,17 +113,16 @@ def get_client(log=print, code_handler=console_code_handler) -> Client:
         saved = _load_saved_settings()
         if saved:
             cl.set_settings(saved)  # reuse the saved session and "device"
-            _login(cl, code_handler)
             try:
-                cl.get_timeline_feed()
+                cl.get_timeline_feed()  # still logged in? (no password login needed)
             except LoginRequired:
                 log("Saved session expired, logging in again...")
                 cl.set_settings({})
                 cl.set_uuids(saved.get("uuids", {}))  # keep the same "device"
-                _login(cl, code_handler)
+                _fresh_login(cl, code_handler, log)
         else:
-            log("No saved session - doing a fresh login (Instagram may ask for a code).")
-            _login(cl, code_handler)
+            log("No saved session - doing a fresh login.")
+            _fresh_login(cl, code_handler, log)
 
         _save_settings(cl)
         _client = cl
@@ -113,6 +133,66 @@ def reset_client() -> None:
     global _client
     with _client_lock:
         _client = None
+
+
+# ---------- download only (no Instagram login needed for public reels) ----------
+
+def download_video(url: str, folder: Path, log=print) -> tuple[Path, str, str]:
+    """Download a reel's original video (no watermark) with yt-dlp, WITHOUT logging in.
+
+    Returns (video_path, caption, uploader). Only public reels can be fetched this way.
+    """
+    import imageio_ffmpeg
+    import yt_dlp
+
+    url = url.strip()
+    if not url:
+        raise MigrateError("Paste a reel link first.")
+    if "instagram.com/" not in url:
+        raise MigrateError("That doesn't look like an Instagram link.")
+
+    folder = Path(folder)
+    opts = {
+        "outtmpl": str(folder / "%(id)s.%(ext)s"),
+        "format": "bv*+ba/b",  # best video + best audio, merged
+        "merge_output_format": "mp4",
+        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+    }
+    log("Downloading video (no login)...")
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as e:
+        msg = str(e).replace("ERROR: ", "")
+        low = msg.lower()
+        if any(w in low for w in ("empty media", "cookies", "login", "logged-in", "private")):
+            raise MigrateError("Instagram won't give this reel without a login. Check the link opens "
+                               "in a private/incognito browser window; reels from private accounts "
+                               "can't be downloaded without logging in.")
+        raise MigrateError(f"Download failed: {msg.split('. ')[0]}")
+
+    if info.get("_type") == "playlist":  # carousel post: take the first video
+        info = next((e for e in info.get("entries") or [] if e), None)
+        if not info:
+            raise MigrateError("No video found in that post.")
+
+    files = [d.get("filepath") for d in info.get("requested_downloads") or [] if d.get("filepath")]
+    path = Path(files[0]) if files else None
+    if not path or not path.exists():
+        found = sorted(folder.glob("*.mp4"))
+        if not found:
+            raise MigrateError("Download finished but no video file was found.")
+        path = found[0]
+
+    caption = info.get("description") or ""
+    uploader = info.get("channel") or info.get("uploader") or ""
+    log(f"Downloaded{(' reel by @' + uploader) if uploader else ''} "
+        f"({path.stat().st_size / 1_048_576:.1f} MB).")
+    return path, caption, uploader
 
 
 # ---------- the actual work ----------
@@ -207,6 +287,14 @@ if __name__ == "__main__":
     try:
         if arg == "--export-session":
             export_session()
+        elif arg.startswith("--download="):
+            out = BASE / "downloads"
+            out.mkdir(exist_ok=True)
+            path, caption, _ = download_video(arg.split("=", 1)[1], out)
+            print(f"Saved: {path}")
+            if caption:
+                (path.with_suffix(".txt")).write_text(caption, encoding="utf-8")
+                print(f"Caption: {path.with_suffix('.txt')}")
         else:
             migrate(arg)
     except MigrateError as e:

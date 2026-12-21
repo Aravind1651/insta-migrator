@@ -3,6 +3,7 @@ Pillow
 python-dotenv
 flask
 gunicorn
+yt-dlp
 # moviepy 2 dependencies (moviepy itself is installed with --no-deps, see render.yaml):
 decorator
 imageio

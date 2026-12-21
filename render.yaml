@@ -20,3 +20,5 @@ services:
         sync: false
       - key: IG_SESSION
         sync: false
+      - key: IG_SESSIONID
+        sync: false

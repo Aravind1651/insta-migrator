@@ -1,14 +1,18 @@
 """Insta Migrator web app - paste a reel link from any device and post it."""
 
 import hmac
+import io
 import os
+import shutil
+import tempfile
 import threading
 import time
 import traceback
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
-from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
 
 import migrate
 
@@ -21,12 +25,16 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 
 
 class Job:
-    def __init__(self, url: str):
+    def __init__(self, url: str, kind: str = "post"):
         self.id = uuid.uuid4().hex
         self.url = url
+        self.kind = kind  # post | download
         self.state = "running"  # running | need_code | done | error
         self.lines: list[str] = []
         self.result = ""
+        self.caption = ""
+        self.file: Path | None = None  # download jobs: the video waiting to be fetched
+        self.tmpdir = ""
         self.code_prompt = ""
         self._code = ""
         self._code_event = threading.Event()
@@ -48,22 +56,37 @@ class Job:
         self._code = code.strip()
         self._code_event.set()
 
+    def cleanup(self):
+        if self.tmpdir:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.tmpdir = ""
+            self.file = None
+
     def run(self):
         try:
-            self.result = migrate.migrate(self.url, log=self.log, code_handler=self.ask_code)
+            if self.kind == "download":
+                self.tmpdir = tempfile.mkdtemp(prefix="dl_")
+                self.file, self.caption, _ = migrate.download_video(self.url, Path(self.tmpdir), log=self.log)
+                self.log("Ready - your browser is saving the video.")
+            else:
+                self.result = migrate.migrate(self.url, log=self.log, code_handler=self.ask_code)
             self.state = "done"
         except migrate.MigrateError as e:
             self.log("Error: " + str(e))
             self.state = "error"
         except Exception as e:
             traceback.print_exc()
-            migrate.reset_client()
+            if self.kind == "post":
+                migrate.reset_client()
             self.log(f"Error: {type(e).__name__}: {e}")
             self.state = "error"
+        if self.state == "error":
+            self.cleanup()
 
     def as_dict(self):
-        return {"id": self.id, "state": self.state, "log": self.lines,
-                "result": self.result, "code_prompt": self.code_prompt}
+        return {"id": self.id, "kind": self.kind, "state": self.state, "log": self.lines,
+                "result": self.result, "caption": self.caption,
+                "has_file": self.file is not None, "code_prompt": self.code_prompt}
 
 
 jobs: dict[str, Job] = {}
@@ -122,20 +145,42 @@ def index():
     return render_template_string(INDEX_HTML)
 
 
-@app.post("/api/post")
-def api_post():
+def start_job(kind: str):
     global current
     url = (request.get_json(silent=True) or {}).get("url", "").strip()
     if not url:
         return jsonify(error="Paste a reel link first."), 400
     with jobs_lock:
         if current and current.state in ("running", "need_code"):
-            return jsonify(error="Another reel is still being posted. Wait for it to finish."), 409
-        job = Job(url)
+            return jsonify(error="Another reel is still being processed. Wait for it to finish."), 409
+        for old in jobs.values():  # a video nobody fetched shouldn't pile up on the server
+            old.cleanup()
+        job = Job(url, kind)
         jobs[job.id] = job
         current = job
     threading.Thread(target=job.run, daemon=True).start()
     return jsonify(job.as_dict())
+
+
+@app.post("/api/post")
+def api_post():
+    return start_job("post")
+
+
+@app.post("/api/download")
+def api_download():
+    return start_job("download")
+
+
+@app.get("/api/job/<job_id>/file")
+def api_file(job_id):
+    job = jobs.get(job_id)
+    if not job or not job.file or not job.file.exists():
+        return "This video is no longer available. Download it again.", 404
+    name = job.file.name
+    data = job.file.read_bytes()  # reels are small; read it, then delete the server copy
+    job.cleanup()
+    return send_file(io.BytesIO(data), as_attachment=True, download_name=name, mimetype="video/mp4")
 
 
 @app.get("/api/job/<job_id>")
@@ -175,8 +220,10 @@ pre{background:#18181b;color:#e4e4e7;padding:12px;border-radius:10px;font-size:1
 .ok{background:#dcfce7;color:#166534;padding:12px;border-radius:10px;margin-top:10px;word-break:break-all}
 .ok a{color:#166534;font-weight:600}
 .hidden{display:none}
+textarea{width:100%;font:14px system-ui,sans-serif;padding:10px;border:1px solid #d4d4d8;border-radius:10px;resize:vertical}
+#capbox .top button{padding:6px 12px;font-size:14px}
 @media (prefers-color-scheme:dark){body{background:#09090b;color:#f4f4f5}.card{background:#18181b}
-input{background:#27272a;color:#f4f4f5;border-color:#3f3f46}button.secondary{background:#3f3f46;color:#f4f4f5}}
+input,textarea{background:#27272a;color:#f4f4f5;border-color:#3f3f46}button.secondary{background:#3f3f46;color:#f4f4f5}}
 """
 
 LOGIN_HTML = """<!doctype html><html><head><meta charset="utf-8">
@@ -195,10 +242,13 @@ INDEX_HTML = """<!doctype html><html><head><meta charset="utf-8">
 <label for="url">Reel link</label>
 <div class="row"><input id="url" type="url" placeholder="https://www.instagram.com/reel/..." autocomplete="off">
 <button class="secondary" id="paste" type="button">Paste</button></div>
-<div class="row"><button id="post" style="width:100%">Post reel</button></div>
+<div class="row"><button id="download" class="secondary" style="flex:1">Download</button>
+<button id="post" style="flex:1">Post reel</button></div>
 <div id="codebox" class="hidden"><p id="codeprompt"></p>
 <div class="row"><input id="code" inputmode="numeric" placeholder="Security code"><button id="sendcode">Send</button></div></div>
 <div id="ok" class="ok hidden"></div>
+<div id="capbox" class="hidden"><div class="top"><p>Caption:</p><button class="secondary" id="copycap" type="button">Copy</button></div>
+<textarea id="caption" readonly rows="5"></textarea></div>
 <div id="err" class="err"></div>
 <p>Log:</p><pre id="log"></pre>
 </div>
@@ -220,31 +270,54 @@ function show(job) {
   $("codebox").classList.toggle("hidden", job.state !== "need_code");
   $("codeprompt").textContent = job.code_prompt;
   const busy = job.state === "running" || job.state === "need_code";
-  $("post").disabled = busy; $("post").textContent = busy ? "Working..." : "Post reel";
-  if (job.state === "done") {
+  setBusy(busy, job.kind);
+  if (job.state === "done" && job.kind === "post") {
     $("ok").innerHTML = 'Posted! <a target="_blank" rel="noopener"></a>';
     $("ok").querySelector("a").href = job.result; $("ok").querySelector("a").textContent = job.result;
     $("ok").classList.remove("hidden"); $("url").value = "";
   }
+  if (job.state === "done" && job.kind === "download") {
+    const fileUrl = "/api/job/" + job.id + "/file";
+    if (job.has_file && localStorage.getItem("fetched") !== job.id) {
+      localStorage.setItem("fetched", job.id);
+      const a = document.createElement("a"); a.href = fileUrl; a.download = ""; document.body.appendChild(a); a.click(); a.remove();
+    }
+    $("ok").innerHTML = 'Downloaded! If it didn\\'t save, <a href="' + fileUrl + '" download>tap here</a>.';
+    $("ok").classList.remove("hidden"); $("url").value = "";
+    $("caption").value = job.caption || "(no caption)";
+    $("capbox").classList.remove("hidden");
+  }
   if (!busy) { clearInterval(timer); timer = null; localStorage.removeItem("jobId"); }
+}
+
+function setBusy(busy, kind) {
+  $("post").disabled = busy; $("download").disabled = busy;
+  $("post").textContent = busy && kind === "post" ? "Posting..." : "Post reel";
+  $("download").textContent = busy && kind === "download" ? "Downloading..." : "Download";
 }
 
 async function poll() {
   try { show(await api("/api/job/" + jobId)); }
-  catch (e) { if (e.message !== "login") { $("err").textContent = e.message; clearInterval(timer); $("post").disabled = false; $("post").textContent = "Post reel"; localStorage.removeItem("jobId"); } }
+  catch (e) { if (e.message !== "login") { $("err").textContent = e.message; clearInterval(timer); setBusy(false); localStorage.removeItem("jobId"); } }
 }
 
 function watch(id) { jobId = id; localStorage.setItem("jobId", id); poll(); timer = setInterval(poll, 2000); }
 
-$("post").onclick = async () => {
-  $("err").textContent = ""; $("ok").classList.add("hidden");
+async function start(kind) {
+  $("err").textContent = ""; $("ok").classList.add("hidden"); $("capbox").classList.add("hidden");
   const url = $("url").value.trim();
   if (!url) { $("err").textContent = "Paste a reel link first."; return; }
-  $("post").disabled = true;
-  try { const job = await api("/api/post", {url}); show(job); watch(job.id); }
-  catch (e) { $("err").textContent = e.message; $("post").disabled = false; }
+  setBusy(true, kind);
+  try { const job = await api("/api/" + kind, {url}); show(job); watch(job.id); }
+  catch (e) { $("err").textContent = e.message; setBusy(false); }
+}
+$("post").onclick = () => start("post");
+$("download").onclick = () => start("download");
+$("copycap").onclick = async () => {
+  try { await navigator.clipboard.writeText($("caption").value); $("copycap").textContent = "Copied!"; }
+  catch { $("caption").select(); document.execCommand("copy"); $("copycap").textContent = "Copied!"; }
+  setTimeout(() => $("copycap").textContent = "Copy", 1500);
 };
-$("url").addEventListener("keydown", e => { if (e.key === "Enter") $("post").click(); });
 $("paste").onclick = async () => {
   try { $("url").value = (await navigator.clipboard.readText()).trim(); }
   catch { $("url").focus(); $("err").textContent = "Clipboard blocked - long-press the box and paste."; }
