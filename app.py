@@ -15,6 +15,7 @@ from pathlib import Path
 from flask import Flask, jsonify, redirect, render_template_string, request, send_file, session, url_for
 
 import migrate
+import video_tools
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY") or os.urandom(32)
@@ -25,11 +26,14 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 
 
 class Job:
-    def __init__(self, url: str, kind: str = "post"):
+    def __init__(self, url: str, kind: str = "post", blur: bool = False, crop: bool = False):
         self.id = uuid.uuid4().hex
         self.url = url
         self.kind = kind  # post | download
-        self.state = "running"  # running | need_code | done | error
+        self.want_blur, self.want_crop = blur, crop  # download jobs: remove a channel name?
+        self.state = "running"  # running | need_code | review | done | error
+        self.preview: Path | None = None
+        self.suggest: dict = {}
         self.lines: list[str] = []
         self.result = ""
         self.caption = ""
@@ -67,6 +71,18 @@ class Job:
             if self.kind == "download":
                 self.tmpdir = tempfile.mkdtemp(prefix="dl_")
                 self.file, self.caption, _ = migrate.download_video(self.url, Path(self.tmpdir), log=self.log)
+                if self.want_blur or self.want_crop:
+                    self.log("Looking for a channel name or logo...")
+                    det = video_tools.detect_overlay(self.file)
+                    self.preview = video_tools.make_preview(self.file, Path(self.tmpdir) / "preview.jpg")
+                    self.suggest = {
+                        "found": det["found"], "message": det["message"],
+                        "blur": det["box"] or {"x": 0.05, "y": 0.85, "w": 0.5, "h": 0.08},
+                        "crop": video_tools.crop_from_box(det["box"]),
+                    }
+                    self.log(det["message"])
+                    self.state = "review"
+                    return
                 self.log("Ready - your browser is saving the video.")
             else:
                 self.result = migrate.migrate(self.url, log=self.log, code_handler=self.ask_code)
@@ -83,10 +99,28 @@ class Job:
         if self.state == "error":
             self.cleanup()
 
+    def apply_edits(self, blur: dict | None, crop: dict | None):
+        """Runs in a thread after the user confirmed the boxes on the preview."""
+        try:
+            if blur or crop:
+                what = " and ".join(w for w, b in (("blurring", blur), ("cropping", crop)) if b)
+                self.log(f"Removing the channel name ({what}) - this can take a minute...")
+                out = Path(self.tmpdir) / f"{self.file.stem}_clean.mp4"
+                video_tools.process_video(self.file, out, blur=blur, crop=crop)
+                self.file = out
+            self.log("Ready - your browser is saving the video.")
+            self.state = "done"
+        except Exception as e:
+            traceback.print_exc()
+            self.log(f"Error while editing the video: {type(e).__name__}: {e}")
+            self.state = "error"
+            self.cleanup()
+
     def as_dict(self):
         return {"id": self.id, "kind": self.kind, "state": self.state, "log": self.lines,
                 "result": self.result, "caption": self.caption,
-                "has_file": self.file is not None, "code_prompt": self.code_prompt}
+                "has_file": self.file is not None, "code_prompt": self.code_prompt,
+                "want_blur": self.want_blur, "want_crop": self.want_crop, "suggest": self.suggest}
 
 
 jobs: dict[str, Job] = {}
@@ -147,7 +181,8 @@ def index():
 
 def start_job(kind: str):
     global current
-    url = (request.get_json(silent=True) or {}).get("url", "").strip()
+    body = request.get_json(silent=True) or {}
+    url = body.get("url", "").strip()
     if not url:
         return jsonify(error="Paste a reel link first."), 400
     with jobs_lock:
@@ -155,7 +190,7 @@ def start_job(kind: str):
             return jsonify(error="Another reel is still being processed. Wait for it to finish."), 409
         for old in jobs.values():  # a video nobody fetched shouldn't pile up on the server
             old.cleanup()
-        job = Job(url, kind)
+        job = Job(url, kind, blur=bool(body.get("blur")), crop=bool(body.get("crop")))
         jobs[job.id] = job
         current = job
     threading.Thread(target=job.run, daemon=True).start()
@@ -170,6 +205,43 @@ def api_post():
 @app.post("/api/download")
 def api_download():
     return start_job("download")
+
+
+@app.get("/api/job/<job_id>/preview")
+def api_preview(job_id):
+    job = jobs.get(job_id)
+    if not job or not job.preview or not job.preview.exists():
+        return "No preview", 404
+    return send_file(io.BytesIO(job.preview.read_bytes()), mimetype="image/jpeg", max_age=0)
+
+
+def _box(value) -> dict | None:
+    """Validate a normalized box from the browser."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        x, y, w, h = (float(value[k]) for k in ("x", "y", "w", "h"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    x, y = min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+    w, h = min(max(w, 0.0), 1.0 - x), min(max(h, 0.0), 1.0 - y)
+    if w < 0.01 or h < 0.01:
+        return None
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
+@app.post("/api/job/<job_id>/process")
+def api_process(job_id):
+    job = jobs.get(job_id)
+    if not job or job.state != "review" or not job.file:
+        return jsonify(error="This video is no longer waiting for edits. Download it again."), 400
+    body = request.get_json(silent=True) or {}
+    blur, crop = _box(body.get("blur")), _box(body.get("crop"))
+    if crop and crop["w"] > 0.99 and crop["h"] > 0.99:
+        crop = None  # "keep everything" = no crop
+    job.state = "running"
+    threading.Thread(target=job.apply_edits, args=(blur, crop), daemon=True).start()
+    return jsonify(job.as_dict())
 
 
 @app.get("/api/job/<job_id>/file")
@@ -222,6 +294,20 @@ pre{background:#18181b;color:#e4e4e7;padding:12px;border-radius:10px;font-size:1
 .hidden{display:none}
 textarea{width:100%;font:14px system-ui,sans-serif;padding:10px;border:1px solid #d4d4d8;border-radius:10px;resize:vertical}
 #capbox .top button{padding:6px 12px;font-size:14px}
+.opts{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px;font-size:15px;align-items:center}
+.opts span{color:#71717a}
+.opts input{width:auto;margin:0 4px 0 0;vertical-align:middle}
+.hint{color:#71717a;font-size:14px;margin:8px 0}
+.stagewrap{text-align:center}
+#stage{position:relative;display:inline-block;overflow:hidden;touch-action:none;user-select:none;cursor:crosshair;border-radius:8px}
+#prev{display:block;max-width:100%;max-height:60vh}
+.box{position:absolute;pointer-events:none;display:none}
+#bbox{background:rgba(239,68,68,.35);border:2px solid #ef4444}
+#cbox{border:2px dashed #3b82f6;box-shadow:0 0 0 9999px rgba(0,0,0,.5)}
+button.mode.active{background:#2563eb;color:#fff}
+.legend{font-size:13px;color:#71717a}
+.sw{display:inline-block;width:12px;height:12px;vertical-align:middle;margin-right:4px}
+.sw.red{background:#ef4444}.sw.blue{border:2px dashed #3b82f6}
 @media (prefers-color-scheme:dark){body{background:#09090b;color:#f4f4f5}.card{background:#18181b}
 input,textarea{background:#27272a;color:#f4f4f5;border-color:#3f3f46}button.secondary{background:#3f3f46;color:#f4f4f5}}
 """
@@ -242,10 +328,23 @@ INDEX_HTML = """<!doctype html><html><head><meta charset="utf-8">
 <label for="url">Reel link</label>
 <div class="row"><input id="url" type="url" placeholder="https://www.instagram.com/reel/..." autocomplete="off">
 <button class="secondary" id="paste" type="button">Paste</button></div>
+<div class="opts"><span>Download options:</span>
+<label><input type="checkbox" id="optblur"> Blur channel name</label>
+<label><input type="checkbox" id="optcrop"> Crop it out</label></div>
 <div class="row"><button id="download" class="secondary" style="flex:1">Download</button>
 <button id="post" style="flex:1">Post reel</button></div>
 <div id="codebox" class="hidden"><p id="codeprompt"></p>
 <div class="row"><input id="code" inputmode="numeric" placeholder="Security code"><button id="sendcode">Send</button></div></div>
+<div id="review" class="hidden">
+<p id="detectmsg"></p>
+<div class="row"><button type="button" class="secondary mode" id="modeblur" style="flex:1">Draw blur box</button>
+<button type="button" class="secondary mode" id="modecrop" style="flex:1">Draw crop area</button></div>
+<p class="hint" id="hint"></p>
+<div class="stagewrap"><div id="stage"><img id="prev" alt="Video preview" draggable="false">
+<div id="cbox" class="box"></div><div id="bbox" class="box"></div></div></div>
+<p class="legend"><span class="sw red"></span>blurred &nbsp;&nbsp; <span class="sw blue"></span>kept when cropping</p>
+<div class="row"><button id="apply" style="flex:1">Save video</button>
+<button class="secondary" id="skip" style="flex:1">Save original</button></div></div>
 <div id="ok" class="ok hidden"></div>
 <div id="capbox" class="hidden"><div class="top"><p>Caption:</p><button class="secondary" id="copycap" type="button">Copy</button></div>
 <textarea id="caption" readonly rows="5"></textarea></div>
@@ -271,6 +370,7 @@ function show(job) {
   $("codeprompt").textContent = job.code_prompt;
   const busy = job.state === "running" || job.state === "need_code";
   setBusy(busy, job.kind);
+  if (job.state === "review") openReview(job); else $("review").classList.add("hidden");
   if (job.state === "done" && job.kind === "post") {
     $("ok").innerHTML = 'Posted! <a target="_blank" rel="noopener"></a>';
     $("ok").querySelector("a").href = job.result; $("ok").querySelector("a").textContent = job.result;
@@ -287,8 +387,72 @@ function show(job) {
     $("caption").value = job.caption || "(no caption)";
     $("capbox").classList.remove("hidden");
   }
-  if (!busy) { clearInterval(timer); timer = null; localStorage.removeItem("jobId"); }
+  if (!busy) { clearInterval(timer); timer = null; if (job.state !== "review") localStorage.removeItem("jobId"); }
 }
+
+// ----- channel-name editor (boxes are 0..1 fractions of the picture) -----
+let boxes = {blur: null, crop: null}, mode = null, reviewFor = null, startPt = null, before = null;
+
+function placeBox(el, b) {
+  if (!b) { el.style.display = "none"; return; }
+  el.style.display = "block";
+  el.style.left = b.x * 100 + "%"; el.style.top = b.y * 100 + "%";
+  el.style.width = b.w * 100 + "%"; el.style.height = b.h * 100 + "%";
+}
+function drawBoxes() { placeBox($("bbox"), boxes.blur); placeBox($("cbox"), boxes.crop); }
+function setMode(m) {
+  mode = m;
+  $("modeblur").classList.toggle("active", m === "blur");
+  $("modecrop").classList.toggle("active", m === "crop");
+  $("hint").textContent = m === "blur"
+    ? "Drag over the channel name to mark what gets blurred."
+    : "Drag to mark the part to KEEP - everything in the dark area is cut off.";
+}
+function openReview(job) {
+  if (reviewFor === job.id) return;
+  reviewFor = job.id;
+  boxes.blur = job.want_blur ? job.suggest.blur : null;
+  boxes.crop = job.want_crop ? job.suggest.crop : null;
+  $("modeblur").classList.toggle("hidden", !job.want_blur);
+  $("modecrop").classList.toggle("hidden", !job.want_crop);
+  $("detectmsg").textContent = job.suggest.message;
+  $("prev").src = "/api/job/" + job.id + "/preview?t=" + Date.now();
+  setMode(job.want_blur ? "blur" : "crop");
+  drawBoxes();
+  $("review").classList.remove("hidden");
+}
+function rel(e) {
+  const r = $("prev").getBoundingClientRect();
+  return {x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1),
+          y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1)};
+}
+$("stage").addEventListener("pointerdown", e => {
+  if (!mode) return;
+  startPt = rel(e); before = boxes[mode];
+  $("stage").setPointerCapture(e.pointerId); e.preventDefault();
+});
+$("stage").addEventListener("pointermove", e => {
+  if (!startPt) return;
+  const p = rel(e);
+  boxes[mode] = {x: Math.min(startPt.x, p.x), y: Math.min(startPt.y, p.y),
+                 w: Math.abs(p.x - startPt.x), h: Math.abs(p.y - startPt.y)};
+  drawBoxes();
+});
+$("stage").addEventListener("pointerup", () => {
+  if (startPt && boxes[mode] && (boxes[mode].w < 0.02 || boxes[mode].h < 0.02)) { boxes[mode] = before; drawBoxes(); }
+  startPt = null;
+});
+$("modeblur").onclick = () => setMode("blur");
+$("modecrop").onclick = () => setMode("crop");
+async function finish(edits) {
+  $("err").textContent = "";
+  try {
+    const job = await api("/api/job/" + jobId + "/process", edits);
+    $("review").classList.add("hidden"); show(job); watch(job.id);
+  } catch (e) { $("err").textContent = e.message; }
+}
+$("apply").onclick = () => finish({blur: boxes.blur, crop: boxes.crop});
+$("skip").onclick = () => finish({blur: null, crop: null});
 
 function setBusy(busy, kind) {
   $("post").disabled = busy; $("download").disabled = busy;
@@ -305,10 +469,14 @@ function watch(id) { jobId = id; localStorage.setItem("jobId", id); poll(); time
 
 async function start(kind) {
   $("err").textContent = ""; $("ok").classList.add("hidden"); $("capbox").classList.add("hidden");
+  $("review").classList.add("hidden"); reviewFor = null;
   const url = $("url").value.trim();
   if (!url) { $("err").textContent = "Paste a reel link first."; return; }
   setBusy(true, kind);
-  try { const job = await api("/api/" + kind, {url}); show(job); watch(job.id); }
+  try {
+    const job = await api("/api/" + kind, {url, blur: $("optblur").checked, crop: $("optcrop").checked});
+    show(job); watch(job.id);
+  }
   catch (e) { $("err").textContent = e.message; setBusy(false); }
 }
 $("post").onclick = () => start("post");
